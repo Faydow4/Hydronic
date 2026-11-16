@@ -20,6 +20,9 @@ in data section
 var name size;
 const name size value;
 list name size lenght;
+clist name vlist;
+(size lenght | num num num...)
+"Text"
 
 value
 no suffix - decimal
@@ -35,23 +38,24 @@ list:start-end
 in code section
 
 math
-set var value/var/const;
-add var value/var/const;
-sub var value/var/const;
-mul var value/var/const;
-div var value/var/const;
-mod var value/var/const;
+set var value;
+set list vlist;
+add var value;
+sub var value;
+mul var value;
+div var value;
+mod var value;
 
-s_add var value/var/const;
-s_sub var value/var/const;
-s_mul var value/var/const;
-s_div var value/var/const;
-s_mod var value/var/const;
+s_add var value;
+s_sub var value;
+s_mul var value;
+s_div var value;
+s_mod var value
 
 logic
-and var value/var;
-or var value/var;
-xor var value/var;
+and var value;
+or var value;
+xor var value;
 not var;
 bit var point bvalue;
 
@@ -60,7 +64,11 @@ lst_set list lenght arg1 arg2...;
 str_set list text;
 
 print
-debug var;
+debug var/const;
+debug list/clist;
+
+cmp var var boolvar bvalue;
+cmp list list boolvar;
 
 constructions
 if boolvar:
@@ -84,8 +92,8 @@ lib name alias;
 <alias> func args;
 
 <console>
-input value/var/const mode;
-output value/var/const mode;
+input value mode;
+output value mode;
 sep value;
 encode value; (set encode win1250+value)
 
@@ -100,13 +108,13 @@ c - char
 <math>
 abs var;
 neg var;
-pow var value/var/const;
-root var value/var/const;
-max value/var/const value/var/const var;
-min value/var/const value/var/const var;
+pow var value;
+root var value;
+max value value var;
+min value value var;
 
 <random>
-generate value/var/const value/var/const var;
+generate value value var;
 
 <time>
 date var var var; (gives year, month, day)
@@ -120,15 +128,3 @@ resume timer;
 stop timer;
 take timer var; (secs)
 take+ timer var; (milsecs)
-
-
-#d list name size lenght;
-#d clist name size args/text;
-#d cont name size;
-
-lst_set list lenght arg1 arg2...;
-str_set list text;
-lst_cmp list1 lenght arg1 arg2...;
-str_cmp list text;
-list:point
-list:start-end

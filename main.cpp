@@ -27,7 +27,7 @@ struct HlibClassField
 {
     string type;
     string name;
-    bool stored = false; // *type: stored in every object, not a function argument
+    bool stored = false;
 };
 
 struct HlibClass
@@ -47,12 +47,15 @@ struct HlibObject
 
 void load_value(ostream&, const string&, const vector<string>&, const vector<string>&, const vector<unsigned char>&, const vector<unsigned char>&, const vector<unsigned long long>&, string);
 void store_value(ostream&, const string&, unsigned, string);
+unsigned long long get_number(string);
+unsigned long long bit_mask(unsigned);
 
 struct HydList
 {
     string name;
     unsigned bits = 8;
     unsigned length = 0;
+    bool is_const = false;
 };
 
 int find_list(const vector<HydList>& lists, const string& name)
@@ -80,6 +83,63 @@ string list_element_name(const string& name, unsigned index)
     return name + "__" + to_string(index);
 }
 
+string unquote_text(const string& token)
+{
+    if (token.size() < 2 || token.front() != '"' || token.back() != '"')
+        throw runtime_error("P040: Expected a quoted text literal");
+
+    return token.substr(1, token.size() - 2);
+}
+
+vector<unsigned long long> parse_alist_values(
+    const vector<string>& tokens,
+    size_t start,
+    unsigned& bits,
+    unsigned& length)
+{
+    if (start >= tokens.size() || tokens[start].empty() || tokens[start][0] != '(')
+        throw runtime_error("P041: Expected alist literal");
+
+    string first = tokens[start].substr(1);
+
+    if (first.empty() || start + 2 >= tokens.size())
+        throw runtime_error("P041: Invalid alist literal");
+
+    bits = (unsigned)get_number(first);
+    length = (unsigned)get_number(tokens[start + 1]);
+
+    if (bits < 1 || bits > 32 || length < 1 || length > 65535)
+        throw runtime_error("P042: Invalid alist dimensions");
+
+    if (tokens[start + 2] != "|")
+        throw runtime_error("P043: Expected '|' in alist literal");
+
+    vector<unsigned long long> values;
+
+    for (size_t i = start + 3; i < tokens.size(); ++i)
+    {
+        string value = tokens[i];
+
+        if (value == ";") continue;
+
+        if (!value.empty() && value.back() == ')')
+            value.pop_back();
+
+        if (value.empty()) continue;
+
+        values.push_back(get_number(value));
+    }
+
+    if (values.size() != length)
+        throw runtime_error("P044: alist value count does not match its length");
+
+    for (auto value : values)
+        if (value > bit_mask(bits))
+            throw runtime_error("P045: alist value does not fit element size");
+
+    return values;
+}
+
 void emit_list_load(
     ostream& out,
     const HydList& list,
@@ -97,6 +157,8 @@ void emit_list_load(
         var_bits, const_bits,
         const_value, "ecx"
     );
+
+    
 
     string done = "_hyd_list_read_done_" + to_string(++serial);
 
@@ -253,7 +315,6 @@ bool parse_str_set_line(
 
     getline(input, source);
 
-    // Удаляем комментарий >>, только если он находится вне кавычек.
     bool quoted = false;
     char quote = 0;
 
@@ -281,7 +342,6 @@ bool parse_str_set_line(
 
     source = trim(source);
 
-    // Удаляем завершающую точку с запятой.
     if (!source.empty() && source.back() == ';')
         source.pop_back();
 
@@ -544,7 +604,7 @@ HlibLibrary load_hlib(string name)
     library.name = name;
     HlibFunction* current = nullptr;
     string line;
-    vector<string> classes = {"var", "value", "num", "bool", "size", "name", "mode", "const", "cvalue"};
+    vector<string> classes = {"var", "value", "num", "bool", "size", "name", "mode", "const", "cvalue", "text"};
 
     enum class HlibSection { None, Init, Data, Class, Functions };
     HlibSection section = HlibSection::None;
@@ -598,8 +658,6 @@ HlibLibrary load_hlib(string name)
         }
         if (clean.rfind("HYDclass ", 0) == 0)
         {
-            // Support both forms: a standalone HYDclass declaration, and
-            // declarations grouped under a preceding HYDclass section marker.
             if (section != HlibSection::Class)
             {
                 if (section_order > 3)
@@ -1163,20 +1221,45 @@ void compile_instruction(ostream& out, const vector<string>& tokens,
         return;
     }
 
+    
     if (func == "debug" || func == "not")
     {
-        if (args.size() != 1) throw runtime_error("P002: " + func + " expects 1 argument");
+        if (args.size() != 1)
+            throw runtime_error("P002: " + func + " expects 1 argument");
+
         int var = find_symbol(var_name, args[0]);
-        if (var == -1) throw runtime_error("P003: Unknown variable: " + args[0]);
-        load_value(out, args[0], var_name, const_name, var_bits, const_bits, const_value);
+
         if (func == "not")
         {
+            if (var == -1)
+                throw runtime_error("P003: Unknown variable: " + args[0]);
+
+            load_value(out, args[0], var_name, const_name,
+                var_bits, const_bits, const_value);
+
             out << "    not eax\n";
             store_value(out, args[0], var_bits[var], "eax");
         }
-        else out << "    invoke DebugNumber, eax, " << (int)var_bits[var] << "\n";
+        else
+        {
+            int constant = vector_find(const_name, args[0]);
+
+            if (var == -1 && constant == -1)
+                throw runtime_error("P003: Unknown variable: " + args[0]);
+
+            load_value(out, args[0], var_name, const_name,
+                var_bits, const_bits, const_value);
+
+            unsigned bits = var != -1
+                ? var_bits[var]
+                : const_bits[constant];
+
+            out << "    invoke DebugNumber, eax, " << bits << "\n";
+        }
+
         return;
     }
+
 
     if (func == "bit")
     {
@@ -1421,13 +1504,10 @@ int main(int argc, char* argv[])
                     const HlibClass& cls = libs[li].classes[ci];
                     vector<const HlibClassField*> public_fields;
                     for (const auto& field : cls.fields) if (field.stored) public_fields.push_back(&field);
-                    // The first class field(s) that are not stored are constructor arguments.
                     vector<const HlibClassField*> constructor_fields;
-                    // A field declared as "name title" takes the object's identifier
-                    // as its value, so it is not supplied again after the object name.
                     for (const auto& field : cls.fields)
                         if (!field.stored && field.type != "name") constructor_fields.push_back(&field);
-                    size_t supplied = tokens.size() - 4; // after <alias> class object ... ;
+                    size_t supplied = tokens.size() - 4; 
                     if (supplied != constructor_fields.size())
                         throw runtime_error("D022: Class " + class_name + " expects " + to_string(constructor_fields.size()) + " constructor arguments");
                     HlibObject object;
@@ -1454,7 +1534,6 @@ int main(int argc, char* argv[])
                         unsigned bits = 32;
                         if (field.name == "int" && !constructor_fields.empty())
                         {
-                            // For real: the size argument named int_size controls the int field width.
                             auto it = find_if(constructor_fields.begin(), constructor_fields.end(), [](const HlibClassField* f) { return f->name == "int_size"; });
                             if (it != constructor_fields.end())
                             {
@@ -1490,6 +1569,106 @@ int main(int argc, char* argv[])
                         var_bits.push_back((unsigned char)bits);
                         var_value.push_back(0);
                     }
+                }
+                else if (func == "clist")
+                {
+                    if (tokens.size() < 4)
+                        throw runtime_error("D030: Invalid clist declaration");
+
+                    string name = tokens[1];
+
+                    if (!is_identifier(name))
+                        throw runtime_error("D031: Invalid clist name: " + name);
+
+                    if (vector_find(var_name, name) != -1 ||
+                        vector_find(const_name, name) != -1 ||
+                        find_list(lists, name) != -1)
+                        throw runtime_error("D032: Duplicate clist name: " + name);
+
+                    HydList list;
+                    list.name = name;
+                    list.is_const = true;
+
+                    if (tokens[2].size() >= 2 &&
+                        tokens[2].front() == '"' &&
+                        tokens[2].back() == '"')
+                    {
+                        string value = tokens[2].substr(1, tokens[2].size() - 2);
+
+                        list.bits = 8;
+                        list.length = (unsigned)value.size();
+
+                        if (list.length == 0)
+                            throw runtime_error("D033: Empty clist is not allowed");
+
+                        for (unsigned i = 0; i < list.length; ++i)
+                        {
+                            string element = list_element_name(name, i);
+
+                            const_name.push_back(element);
+                            const_bits.push_back(8);
+                            const_value.push_back((unsigned char)value[i]);
+                        }
+                    }
+
+                    else if (!tokens[2].empty() && tokens[2].front() == '(')
+                    {
+                        string first = tokens[2].substr(1);
+
+                        if (first.empty() || tokens.size() < 7)
+                            throw runtime_error("D034: Invalid alist");
+
+                        if (tokens.back() != ";")
+                            throw runtime_error("D034: Invalid alist");
+
+                        list.bits = (unsigned)get_number(first);
+                        list.length = (unsigned)get_number(tokens[3]);
+
+                        if (list.bits < 1 || list.bits > 32)
+                            throw runtime_error("D035: Invalid alist element size");
+
+                        if (list.length < 1 || list.length > 65535)
+                            throw runtime_error("D036: Invalid alist length");
+
+                        if (tokens[4] != "|")
+                            throw runtime_error("D037: Expected '|' in alist");
+
+                        vector<unsigned long long> values;
+
+                        for (size_t i = 5; i + 1 < tokens.size(); ++i)
+                        {
+                            string value = tokens[i];
+
+                            if (!value.empty() && value.back() == ')')
+                                value.pop_back();
+
+                            if (value.empty())
+                                continue;
+
+                            values.push_back(get_number(value));
+                        }
+
+                        if (values.size() != list.length)
+                            throw runtime_error("D038: Alist value count mismatch");
+
+                        for (unsigned i = 0; i < list.length; ++i)
+                        {
+                            if (values[i] > bit_mask(list.bits))
+                                throw runtime_error("D039: Alist value exceeds element size");
+
+                            string element = list_element_name(name, i);
+
+                            const_name.push_back(element);
+                            const_bits.push_back((unsigned char)list.bits);
+                            const_value.push_back(values[i]);
+                        }
+                    }
+                    else
+                    {
+                        throw runtime_error("D040: Expected text or alist");
+                    }
+
+                    lists.push_back(list);
                 }
                 else if (func == "var" && tokens.size() == 4)
                 {
@@ -1534,6 +1713,9 @@ int main(int argc, char* argv[])
         asmp << ".386\n.model flat, stdcall\noption casemap:none\n\n";
         asmp << "includelib kernel32.lib\n";
         asmp << "DebugNumber PROTO :DWORD, :DWORD\n";
+        asmp << "DebugNumberInline PROTO :DWORD, :DWORD\n";
+        asmp << "DebugSpace PROTO\n";
+        asmp << "DebugNewLine PROTO\n";
         asmp << "ExitProcess PROTO :DWORD\n\n";
 
         for (const HlibLibrary& library : libs)
@@ -1567,8 +1749,375 @@ int main(int argc, char* argv[])
                 }
             }
 
-            // List-specific instructions are lowered here so their elements remain
-            // ordinary Hydronic values for the existing arithmetic/compiler pipeline.
+            if (first == "set" && tokens.size() >= 4 && tokens.back() == ";")
+            {
+                string dst_name = tokens[1];
+                string dst_index;
+
+                bool destination_is_list =
+                    find_list(lists, dst_name) != -1 ||
+                    parse_list_reference(dst_name, dst_name, dst_index);
+
+                if (destination_is_list)
+                {
+                    if (tokens.size() < 4)
+                        throw runtime_error("P040: Invalid list set");
+
+                    size_t dst_colon = tokens[1].find(':');
+                    string dst_list_name = tokens[1];
+                    string dst_range;
+
+                    if (dst_colon != string::npos)
+                    {
+                        dst_list_name = tokens[1].substr(0, dst_colon);
+                        dst_range = tokens[1].substr(dst_colon + 1);
+                    }
+
+                    int dst = find_list(lists, dst_list_name);
+
+                    if (dst == -1)
+                        throw runtime_error("P041: Unknown destination list: " + dst_list_name);
+
+                    if (lists[dst].is_const)
+                        throw runtime_error("P042: Cannot modify constant list: " + dst_list_name);
+
+                    unsigned dst_begin = 0;
+                    unsigned dst_count = lists[dst].length;
+
+                    if (!dst_range.empty())
+                    {
+                        size_t dash = dst_range.find('-');
+
+                        if (dash == string::npos)
+                        {
+                            unsigned long long point = get_number(dst_range);
+
+                            if (point >= lists[dst].length)
+                                throw runtime_error("P043: Destination index out of range");
+
+                            dst_begin = (unsigned)point;
+                            dst_count = 1;
+                        }
+                        else
+                        {
+                            unsigned long long begin = get_number(dst_range.substr(0, dash));
+                            unsigned long long end = get_number(dst_range.substr(dash + 1));
+
+                            if (begin > end || end >= lists[dst].length)
+                                throw runtime_error("P044: Destination range out of range");
+
+                            dst_begin = (unsigned)begin;
+                            dst_count = (unsigned)(end - begin + 1);
+                        }
+                    }
+
+                    vector<string> source_values;
+
+                    if (tokens[2].size() >= 2 &&
+                        tokens[2].front() == '"' &&
+                        tokens[2].back() == '"')
+                    {
+                        string value = tokens[2].substr(1, tokens[2].size() - 2);
+
+                        for (unsigned char c : value)
+                            source_values.push_back(to_string((unsigned)c));
+                    }
+                    else if (!tokens[2].empty() && tokens[2].front() == '(')
+                    {
+                        if (tokens.size() < 6)
+                            throw runtime_error("P045: Invalid alist");
+
+                        string bits_text = tokens[2].substr(1);
+                        string length_text = tokens[3];
+
+                        if (bits_text.empty())
+                            throw runtime_error("P045: Invalid alist");
+
+                        unsigned long long bits = get_number(bits_text);
+                        unsigned long long length = get_number(length_text);
+
+                        if (bits < 1 || bits > 32)
+                            throw runtime_error("P046: Invalid alist element size");
+
+                        if (length < 1 || length > 65535)
+                            throw runtime_error("P047: Invalid alist length");
+
+                        if (tokens[4] != "|")
+                            throw runtime_error("P048: Expected '|' in alist");
+
+                        vector<unsigned long long> values;
+
+                        for (size_t i = 5; i + 1 < tokens.size(); ++i)
+                        {
+                            string value = tokens[i];
+
+                            if (!value.empty() && value.back() == ')')
+                                value.pop_back();
+
+                            if (value.empty())
+                                continue;
+
+                            unsigned long long number = get_number(value);
+
+                            if (number > bit_mask((unsigned)bits))
+                                throw runtime_error("P049: Alist value exceeds element size");
+
+                            values.push_back(number);
+                        }
+
+                        if (values.size() != length)
+                            throw runtime_error("P050: Alist value count mismatch");
+
+                        if (bits != lists[dst].bits)
+                            throw runtime_error("P051: Alist element size does not match destination");
+
+                        for (auto value : values)
+                            source_values.push_back(to_string(value));
+                    }
+
+                    else
+                    {
+                        string src_name = tokens[2];
+                        string src_range;
+
+                        size_t src_colon = src_name.find(':');
+
+                        if (src_colon != string::npos)
+                        {
+                            src_range = src_name.substr(src_colon + 1);
+                            src_name = src_name.substr(0, src_colon);
+                        }
+
+                        int src = find_list(lists, src_name);
+
+                        if (src == -1)
+                            throw runtime_error("P052: Unknown source list: " + src_name);
+
+                        unsigned src_begin = 0;
+                        unsigned src_count = lists[src].length;
+
+                        if (!src_range.empty())
+                        {
+                            size_t dash = src_range.find('-');
+
+                            if (dash == string::npos)
+                            {
+                                unsigned long long point = get_number(src_range);
+
+                                if (point >= lists[src].length)
+                                    throw runtime_error("P053: Source index out of range");
+
+                                src_begin = (unsigned)point;
+                                src_count = 1;
+                            }
+                            else
+                            {
+                                unsigned long long begin = get_number(src_range.substr(0, dash));
+                                unsigned long long end = get_number(src_range.substr(dash + 1));
+
+                                if (begin > end || end >= lists[src].length)
+                                    throw runtime_error("P054: Source range out of range");
+
+                                src_begin = (unsigned)begin;
+                                src_count = (unsigned)(end - begin + 1);
+                            }
+                        }
+
+                        for (unsigned i = 0; i < src_count; ++i)
+                        {
+                            string temp = "_hyd_set_copy_" +
+                                to_string(++list_codegen_serial);
+
+                            var_name.push_back(temp);
+                            var_bits.push_back((unsigned char)lists[src].bits);
+                            var_value.push_back(0);
+
+                            vector<string> load = {
+                                "set", temp,
+                                list_element_name(src_name, src_begin + i),
+                                ";"
+                            };
+
+                            compile_instruction(
+                                generated_code, load,
+                                var_name, var_bits,
+                                const_name, const_bits, const_value,
+                                libs_name, libs_alias, libs, objects
+                            );
+
+                            source_values.push_back(temp);
+                        }
+                    }
+
+                    if (source_values.size() > dst_count)
+                        throw runtime_error("P055: Source is longer than destination range");
+
+                    for (unsigned i = 0; i < dst_count; ++i)
+                    {
+                        string value = i < source_values.size()
+                            ? source_values[i]
+                            : "0";
+
+                        vector<string> write = {
+                            "set",
+                            list_element_name(dst_list_name, dst_begin + i),
+                            value,
+                            ";"
+                        };
+
+                        compile_instruction(
+                            generated_code, write,
+                            var_name, var_bits,
+                            const_name, const_bits, const_value,
+                            libs_name, libs_alias, libs, objects
+                        );
+                    }
+
+                    continue;
+                }
+            }
+
+
+            if (first == "cmp" && tokens.size() == 5 && tokens.back() == ";")
+            {
+                string left_name = tokens[1];
+                string right_name = tokens[2];
+                string result_name = tokens[3];
+
+                int left = find_list(lists, left_name);
+                int right = find_list(lists, right_name);
+
+                if (left != -1 || right != -1)
+                {
+                    if (left == -1 || right == -1)
+                        throw runtime_error("P060: Both cmp arguments must be lists");
+
+                    int result = find_symbol(var_name, result_name);
+
+                    if (result == -1)
+                        throw runtime_error("P061: Unknown cmp result variable: " + result_name);
+
+                    unsigned id = ++next_construction_id;
+
+                    string false_label = "_hyd_cmp_false_" + to_string(id);
+                    string end_label = "_hyd_cmp_end_" + to_string(id);
+
+                    vector<string> set_zero = {
+                        "set", result_name, "0", ";"
+                    };
+
+                    compile_instruction(
+                        generated_code, set_zero,
+                        var_name, var_bits,
+                        const_name, const_bits, const_value,
+                        libs_name, libs_alias, libs, objects
+                    );
+
+                    if (lists[left].bits == lists[right].bits &&
+                        lists[left].length == lists[right].length)
+                    {
+                        for (unsigned i = 0; i < lists[left].length; ++i)
+                        {
+                            string left_element =
+                                list_element_name(left_name, i);
+
+                            string right_element =
+                                list_element_name(right_name, i);
+
+                            load_value(
+                                generated_code, left_element,
+                                var_name, const_name,
+                                var_bits, const_bits, const_value
+                            );
+
+                            generated_code << "    push eax\n";
+
+                            load_value(
+                                generated_code, right_element,
+                                var_name, const_name,
+                                var_bits, const_bits, const_value
+                            );
+
+                            generated_code << "    mov ecx, eax\n";
+                            generated_code << "    pop eax\n";
+                            generated_code << "    cmp eax, ecx\n";
+                            generated_code << "    jne " << false_label << "\n";
+                        }
+
+                        vector<string> set_one = {
+                            "set", result_name, "1", ";"
+                        };
+
+                        compile_instruction(
+                            generated_code, set_one,
+                            var_name, var_bits,
+                            const_name, const_bits, const_value,
+                            libs_name, libs_alias, libs, objects
+                        );
+                    }
+
+                    generated_code << "    jmp " << end_label << "\n";
+                    generated_code << false_label << ":\n";
+                    generated_code << end_label << ":\n";
+
+                    continue;
+                }
+            }
+
+            
+            if (first == "debug" && tokens.size() == 3 && tokens.back() == ";")
+            {
+                string name = tokens[1];
+                int list_index = find_list(lists, name);
+
+                if (list_index != -1)
+                {
+                    for (unsigned i = 0; i < lists[list_index].length; ++i)
+                    {
+                        string element = list_element_name(name, i);
+
+                        int var = find_symbol(var_name, element);
+                        int constant = vector_find(const_name, element);
+
+                        if (var != -1)
+                        {
+                            load_value(
+                                generated_code, element,
+                                var_name, const_name,
+                                var_bits, const_bits, const_value
+                            );
+
+                            generated_code << "    invoke DebugNumberInline, eax, "
+                                << (int)var_bits[var] << "\n";
+                        }
+                        else if (constant != -1)
+                        {
+                            load_value(
+                                generated_code, element,
+                                var_name, const_name,
+                                var_bits, const_bits, const_value
+                            );
+
+                            generated_code << "    invoke DebugNumberInline, eax, "
+                                << (int)const_bits[constant] << "\n";
+                        }
+                        else
+                        {
+                            throw runtime_error(
+                                "P056: Unknown list element: " + element
+                            );
+                        }
+
+                        if (i + 1 < lists[list_index].length)
+                            generated_code << "    invoke DebugSpace\n";
+                    }
+
+                    generated_code << "    invoke DebugNewLine\n";
+                    continue;
+                }
+            }
+
+
             if (first == "lst_set")
             {
                 if (tokens.size() < 4 || tokens.back() != ";")
@@ -1646,8 +2195,6 @@ int main(int argc, char* argv[])
 
                     if (src == -1)
                     {
-                        // Если источник не является списком,
-                        // считаем весь остаток строки обычным текстом.
                         for (unsigned char c : source)
                             source_values.push_back(to_string((unsigned)c));
                     }
@@ -1857,7 +2404,6 @@ int main(int argc, char* argv[])
                     string temp = "_hyd_list_while_" + to_string(++list_codegen_serial);
                     var_name.push_back(temp); var_bits.push_back((unsigned char)lists[li].bits); var_value.push_back(0);
                     condition = temp;
-                    // Re-evaluate the list element at the top of every while iteration.
                     condition_var = find_symbol(var_name, condition);
                 }
                 if (condition_var == -1) throw runtime_error("P003: Unknown variable: " + condition);
