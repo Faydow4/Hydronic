@@ -98,6 +98,10 @@ put list adrlist;
 get adrlist list;
 send adrlist list;
 
+subfuctions
+\subf name
+name;
+
 libs
 lib name alias;
 <alias> func args;
