@@ -23,6 +23,9 @@ list name size lenght;
 clist name vlist;
 (size lenght | num num num...)
 "Text"
+adr name;
+adrlist name;
+clone name var;
 
 value
 no suffix - decimal
@@ -86,6 +89,14 @@ end;
 while boolvar:
 *some code*
 end;
+
+adresses
+put var adr;
+get adr var;
+send adr var;
+put list adrlist;
+get adrlist list;
+send adrlist list;
 
 libs
 lib name alias;

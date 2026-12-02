@@ -58,6 +58,56 @@ struct HydList
     bool is_const = false;
 };
 
+struct HydClone
+{
+    string name;
+    string source;
+    bool is_list = false;
+};
+
+string resolve_clone_token(
+    const string& token,
+    const vector<HydClone>& clones)
+{
+    if (token.empty() || token.front() == '"' || token.front() == '\'')
+        return token;
+
+    string base = token;
+    string suffix;
+
+    size_t colon = token.find(':');
+
+    if (colon != string::npos)
+    {
+        base = token.substr(0, colon);
+        suffix = token.substr(colon);
+    }
+
+    for (size_t pass = 0; pass <= clones.size(); ++pass)
+    {
+        auto it = find_if(
+            clones.begin(),
+            clones.end(),
+            [&](const HydClone& clone)
+            {
+                return clone.name == base;
+            });
+
+        if (it == clones.end())
+            break;
+
+        base = it->source;
+    }
+
+    return base + suffix;
+}
+
+struct HydSubfunction
+{
+    string name;
+    vector<string> code;
+};
+
 int find_list(const vector<HydList>& lists, const string& name)
 {
     for (int i = 0; i < (int)lists.size(); ++i)
@@ -1206,13 +1256,240 @@ void compile_instruction(ostream& out, const vector<string>& tokens,
     const vector<string>& var_name, const vector<unsigned char>& var_bits,
     const vector<string>& const_name, const vector<unsigned char>& const_bits,
     const vector<unsigned long long>& const_value,
+    const vector<string>& adr_names,
+    const vector<string>& adrlist_names,
     const vector<string>& libs_name, const vector<string>& libs_alias,
-    const vector<HlibLibrary>& libs, const vector<HlibObject>& objects)
+    const vector<HlibLibrary>& libs, const vector<HlibObject>& objects,
+    const vector<HydList>* lists = nullptr)
 {
     if (tokens.empty()) return;
     string func = tokens[0];
     if (tokens.back() != ";") throw runtime_error("P001: Expected ';' after instruction: " + func);
     vector<string> args(tokens.begin() + 1, tokens.end() - 1);
+
+    if (func == "put" || func == "get" || func == "send")
+    if (func == "put" || func == "get" || func == "send")
+{
+    if (args.size() != 2)
+        throw runtime_error("P010: " + func + " expects 2 arguments");
+
+    int first_list = lists != nullptr
+        ? find_list(*lists, args[0]) : -1;
+
+    int second_list = lists != nullptr
+        ? find_list(*lists, args[1]) : -1;
+
+    int first_adr = find_symbol(adr_names, args[0]);
+    int second_adr = find_symbol(adr_names, args[1]);
+
+    int first_adrlist = find_symbol(adrlist_names, args[0]);
+    int second_adrlist = find_symbol(adrlist_names, args[1]);
+
+    // put list adrlist
+    if (func == "put" &&
+        (first_list != -1 || second_adrlist != -1))
+    {
+        if (first_list == -1 || second_adrlist == -1)
+            throw runtime_error("P015: put expects list and adrlist");
+
+        const HydList& list = (*lists)[first_list];
+
+        if (list.is_const)
+            throw runtime_error("P016: Cannot get address of constant list");
+
+        out << "    mov DWORD PTR [" << args[1]
+            << "__address], OFFSET "
+            << list_element_name(list.name, 0) << "\n";
+
+        out << "    mov DWORD PTR [" << args[1]
+            << "__length], " << list.length << "\n";
+
+        out << "    mov BYTE PTR [" << args[1]
+            << "__bits], " << list.bits << "\n";
+
+        return;
+    }
+
+    // get adrlist list
+    if (func == "get" &&
+        (first_adrlist != -1 || second_list != -1))
+    {
+        if (first_adrlist == -1 || second_list == -1)
+            throw runtime_error("P017: get expects adrlist and list");
+
+        const HydList& list = (*lists)[second_list];
+
+        if (list.is_const)
+            throw runtime_error("P018: Cannot write to constant list");
+
+        string descriptor = args[0];
+
+        out << "    mov eax, DWORD PTR [" << descriptor << "__length]\n";
+        out << "    cmp eax, " << list.length << "\n";
+        out << "    jne adrlist_error\n";
+
+        out << "    mov al, BYTE PTR [" << descriptor << "__bits]\n";
+        out << "    cmp al, " << list.bits << "\n";
+        out << "    jne adrlist_error\n";
+
+        out << "    mov esi, DWORD PTR [" << descriptor << "__address]\n";
+
+        unsigned stride = list.bits <= 8 ? 1 :
+                          list.bits <= 16 ? 2 : 4;
+
+        for (unsigned i = 0; i < list.length; ++i)
+        {
+            if (stride == 1)
+                out << "    movzx eax, BYTE PTR [esi]\n";
+            else if (stride == 2)
+                out << "    movzx eax, WORD PTR [esi]\n";
+            else
+                out << "    mov eax, DWORD PTR [esi]\n";
+
+            store_value(
+                out,
+                list_element_name(list.name, i),
+                list.bits
+            );
+
+            out << "    add esi, " << stride << "\n";
+        }
+
+        return;
+    }
+
+    // send list adrlist
+    if (func == "send" &&
+        (first_list != -1 || second_adrlist != -1))
+    {
+        if (first_list == -1 || second_adrlist == -1)
+            throw runtime_error("P019: send expects list and adrlist");
+
+        const HydList& list = (*lists)[first_list];
+
+        if (list.is_const)
+            throw runtime_error("P020: Cannot send constant list");
+
+        string descriptor = args[1];
+
+        out << "    mov eax, DWORD PTR [" << descriptor << "__length]\n";
+        out << "    cmp eax, " << list.length << "\n";
+        out << "    jne adrlist_error\n";
+
+        out << "    mov al, BYTE PTR [" << descriptor << "__bits]\n";
+        out << "    cmp al, " << list.bits << "\n";
+        out << "    jne adrlist_error\n";
+
+        out << "    mov esi, DWORD PTR [" << descriptor << "__address]\n";
+
+        unsigned stride = list.bits <= 8 ? 1 :
+                          list.bits <= 16 ? 2 : 4;
+
+        for (unsigned i = 0; i < list.length; ++i)
+        {
+            load_value(
+                out,
+                list_element_name(list.name, i),
+                var_name,
+                const_name,
+                var_bits,
+                const_bits,
+                const_value
+            );
+
+            if (stride == 1)
+                out << "    mov BYTE PTR [esi], al\n";
+            else if (stride == 2)
+                out << "    mov WORD PTR [esi], ax\n";
+            else
+                out << "    mov DWORD PTR [esi], eax\n";
+
+            out << "    add esi, " << stride << "\n";
+        }
+
+        return;
+    }
+
+    // put var adr
+    if (func == "put")
+    {
+        int source = find_symbol(var_name, args[0]);
+
+        if (source == -1)
+            throw runtime_error("P011: put source must be a variable");
+
+        if (second_adr == -1)
+            throw runtime_error("P012: put destination must be adr");
+
+        out << "    mov DWORD PTR [" << args[1]
+            << "], OFFSET " << args[0] << "\n";
+
+        return;
+    }
+
+    // get adr var
+    if (func == "get")
+    {
+        int destination = find_symbol(var_name, args[1]);
+
+        if (first_adr == -1)
+            throw runtime_error("P013: get source must be adr");
+
+        if (destination == -1)
+            throw runtime_error("P014: get destination must be a variable");
+
+        out << "    mov edx, DWORD PTR [" << args[0] << "]\n";
+
+        string storage = storage_type(var_bits[destination]);
+
+        if (storage == "BYTE")
+            out << "    movzx eax, BYTE PTR [edx]\n";
+        else if (storage == "WORD")
+            out << "    movzx eax, WORD PTR [edx]\n";
+        else
+            out << "    mov eax, DWORD PTR [edx]\n";
+
+        store_value(out, args[1], var_bits[destination]);
+
+        return;
+    }
+
+    // send adr value
+    if (func == "send")
+    {
+        if (first_adr == -1)
+            throw runtime_error("P021: send destination must be adr");
+
+        int source = find_symbol(var_name, args[1]);
+        int constant = vector_find(const_name, args[1]);
+
+        if (source == -1 && constant == -1 &&
+            !is_number_token(args[1]))
+            throw runtime_error("P022: Unknown send source: " + args[1]);
+
+        // Для переменной или константы ширина известна.
+        // Для числового литерала пока используется 32 бита.
+        unsigned bits = source != -1 ? var_bits[source] :
+                        constant != -1 ? const_bits[constant] : 32;
+
+        load_value(
+            out, args[1],
+            var_name, const_name,
+            var_bits, const_bits, const_value
+        );
+
+        if (bits < 32)
+            out << "    and eax, " << masm_number(bit_mask(bits)) << "\n";
+
+        string storage = storage_type(bits);
+
+        out << "    mov edx, DWORD PTR [" << args[0] << "]\n";
+        out << "    mov " << storage << " PTR [edx], "
+            << low_register(bits, "eax") << "\n";
+
+        return;
+    }
+}
 
     if (func.size() >= 3 && func.front() == '<' && func.back() == '>')
     {
@@ -1415,20 +1692,29 @@ int main(int argc, char* argv[])
     vector<string> var_name, const_name;
     vector<unsigned char> var_bits, const_bits;
     vector<unsigned long long> var_value, const_value;
+    vector<string> adr_names;
+    vector<string> adrlist_names;
     vector<string> libs_name, libs_alias;
     vector<HlibLibrary> libs;
     vector<HlibObject> objects;
     vector<HydList> lists;
+    vector<HydClone> clones;
     vector<string> code;
+    vector<HydSubfunction> subfunctions;
+    int current_subf = -1;
 
     bool section[] = {false, false, false, false};
     bool foundMain = false;
     string line;
+    size_t current_line = 0;
+    size_t error_line = 0;
 
     try
     {
         while (getline(hydp, line))
         {
+            ++current_line;
+            error_line = current_line;
             string clean = trim(line);
             if (clean.empty() || clean[0] == '>') continue;
             vector<string> tokens = split(clean);
@@ -1456,10 +1742,32 @@ int main(int argc, char* argv[])
                 section[3] = false;
                 continue;
             }
+            if (func == "\\subf")
+            {
+                if (!section[1] || foundMain)
+                    throw runtime_error("S008: Invalid subf declaration");
+
+                if (tokens.size() != 2 || !is_identifier(tokens[1]))
+                    throw runtime_error("S009: Invalid subf name");
+
+                string name = tokens[1];
+
+                for (const auto& subf : subfunctions)
+                    if (subf.name == name)
+                        throw runtime_error("S010: Duplicate subf name: " + name);
+
+                subfunctions.push_back({name, {}});
+                current_subf = (int)subfunctions.size() - 1;
+                continue;
+            }
+
             if (func == "\\main")
             {
-                if (!section[1] || foundMain) throw runtime_error("S004: Invalid main section");
+                if (!section[1] || foundMain)
+                    throw runtime_error("S004: Invalid main section");
+
                 foundMain = true;
+                current_subf = -1;
                 continue;
             }
             if (func == "/end")
@@ -1549,6 +1857,46 @@ int main(int argc, char* argv[])
                         object.field_names.push_back(field_name);
                     }
                     objects.push_back(object);
+                }
+                else if (func == "adr")
+                {
+                    if (tokens.size() != 3 || tokens.back() != ";")
+                        throw runtime_error("D041: Invalid adr declaration");
+
+                    string name = tokens[1];
+
+                    if (!is_identifier(name))
+                        throw runtime_error("D042: Invalid adr name: " + name);
+
+                    if (vector_find(var_name, name) != -1 ||
+                        vector_find(const_name, name) != -1 ||
+                        find_list(lists, name) != -1)
+                        throw runtime_error("D043: Duplicate adr name: " + name);
+
+                    adr_names.push_back(name);
+
+                    var_name.push_back(name);
+                    var_bits.push_back(32);
+                    var_value.push_back(0);
+                }
+                else if (func == "adrlist")
+                {
+                    if (tokens.size() != 3 || tokens.back() != ";")
+                        throw runtime_error("D044: Invalid adrlist declaration");
+
+                    string name = tokens[1];
+
+                    if (!is_identifier(name))
+                        throw runtime_error("D045: Invalid adrlist name: " + name);
+
+                    if (vector_find(var_name, name) != -1 ||
+                        vector_find(const_name, name) != -1 ||
+                        find_list(lists, name) != -1 ||
+                        vector_find(adr_names, name) != -1 ||
+                        vector_find(adrlist_names, name) != -1)
+                        throw runtime_error("D046: Duplicate adrlist name: " + name);
+
+                    adrlist_names.push_back(name);
                 }
                 else if (func == "list" && tokens.size() == 5)
                 {
@@ -1670,6 +2018,43 @@ int main(int argc, char* argv[])
 
                     lists.push_back(list);
                 }
+                else if (func == "clone" && tokens.size() == 4)
+                {
+                    string name = tokens[1];
+                    string source = tokens[2];
+
+                    if (!is_identifier(name))
+                        throw runtime_error("D047: Invalid clone name: " + name);
+
+                    // Проверка повторного объявления
+                    if (vector_find(var_name, name) != -1 ||
+                        vector_find(const_name, name) != -1 ||
+                        find_list(lists, name) != -1 ||
+                        find_if(clones.begin(), clones.end(),
+                            [&](const HydClone& c)
+                            {
+                                return c.name == name;
+                            }) != clones.end())
+                    {
+                        throw runtime_error("D048: Duplicate clone name: " + name);
+                    }
+
+                    // Разрешаем цепочку клонов
+                    string source_name = resolve_clone_token(source, clones);
+
+                    bool source_is_list = find_list(lists, source_name) != -1;
+
+                    bool source_is_var =
+                        find_symbol(var_name, source_name) != -1 &&
+                        !source_is_list;
+
+                    if (!source_is_var && !source_is_list)
+                        throw runtime_error(
+                            "D049: Clone source must be a declared variable or list: "
+                            + source);
+
+                    clones.push_back({name, source_name, source_is_list});
+                }
                 else if (func == "var" && tokens.size() == 4)
                 {
                     string name = tokens[1];
@@ -1694,7 +2079,14 @@ int main(int argc, char* argv[])
                     const_bits.push_back((unsigned char)bits);
                     const_value.push_back(value);
                 }
+                
                 else throw runtime_error("D013: Invalid data declaration: " + clean);
+                continue;
+            }
+
+            if (section[1] && !foundMain && current_subf != -1)
+            {
+                subfunctions[current_subf].code.push_back(clean);
                 continue;
             }
 
@@ -1735,6 +2127,9 @@ int main(int argc, char* argv[])
             vector<string> tokens = split(instruction);
             if (tokens.empty()) continue;
 
+            for (string& token : tokens)
+            token = resolve_clone_token(token, clones);
+
             string first = tokens.front();
             if (!first.empty() && first.back() == ':') first.pop_back();
             for (string& token : tokens)
@@ -1754,9 +2149,13 @@ int main(int argc, char* argv[])
                 string dst_name = tokens[1];
                 string dst_index;
 
+                string parsed_list_name;
+                string parsed_index;
+
                 bool destination_is_list =
                     find_list(lists, dst_name) != -1 ||
-                    parse_list_reference(dst_name, dst_name, dst_index);
+                    (parse_list_reference(dst_name, parsed_list_name, parsed_index) &&
+                    find_list(lists, parsed_list_name) != -1);
 
                 if (destination_is_list)
                 {
@@ -1941,7 +2340,7 @@ int main(int argc, char* argv[])
                             compile_instruction(
                                 generated_code, load,
                                 var_name, var_bits,
-                                const_name, const_bits, const_value,
+                                const_name, const_bits, const_value, adr_names, adrlist_names,
                                 libs_name, libs_alias, libs, objects
                             );
 
@@ -1968,7 +2367,7 @@ int main(int argc, char* argv[])
                         compile_instruction(
                             generated_code, write,
                             var_name, var_bits,
-                            const_name, const_bits, const_value,
+                            const_name, const_bits, const_value, adr_names, adrlist_names,
                             libs_name, libs_alias, libs, objects
                         );
                     }
@@ -2009,7 +2408,7 @@ int main(int argc, char* argv[])
                     compile_instruction(
                         generated_code, set_zero,
                         var_name, var_bits,
-                        const_name, const_bits, const_value,
+                        const_name, const_bits, const_value, adr_names, adrlist_names,
                         libs_name, libs_alias, libs, objects
                     );
 
@@ -2051,7 +2450,7 @@ int main(int argc, char* argv[])
                         compile_instruction(
                             generated_code, set_one,
                             var_name, var_bits,
-                            const_name, const_bits, const_value,
+                            const_name, const_bits, const_value, adr_names, adrlist_names,
                             libs_name, libs_alias, libs, objects
                         );
                     }
@@ -2131,13 +2530,13 @@ int main(int argc, char* argv[])
                 {
                     vector<string> lowered = {"set", list_element_name(lists[li].name, i), tokens[3 + i], ";"};
                     compile_instruction(generated_code, lowered, var_name, var_bits,
-                        const_name, const_bits, const_value, libs_name, libs_alias, libs, objects);
+                        const_name, const_bits, const_value, adr_names, adrlist_names, libs_name, libs_alias, libs, objects);
                 }
                 for (unsigned i = (unsigned)count; i < lists[li].length; ++i)
                 {
                     vector<string> lowered = {"set", list_element_name(lists[li].name, i), "0", ";"};
                     compile_instruction(generated_code, lowered, var_name, var_bits,
-                        const_name, const_bits, const_value, libs_name, libs_alias, libs, objects);
+                        const_name, const_bits, const_value, adr_names, adrlist_names, libs_name, libs_alias, libs, objects);
                 }
                 continue;
             }
@@ -2238,7 +2637,7 @@ int main(int argc, char* argv[])
                             compile_instruction(
                                 generated_code, load,
                                 var_name, var_bits,
-                                const_name, const_bits, const_value,
+                                const_name, const_bits, const_value, adr_names, adrlist_names,
                                 libs_name, libs_alias, libs, objects
                             );
 
@@ -2253,7 +2652,7 @@ int main(int argc, char* argv[])
                 {
                     string value = i < source_values.size() ? source_values[i] : "0";
                     vector<string> write = {"set", list_element_name(dst_name, dst_begin + i), value, ";"};
-                    compile_instruction(generated_code, write, var_name, var_bits, const_name, const_bits, const_value, libs_name, libs_alias, libs, objects);
+                    compile_instruction(generated_code, write, var_name, var_bits, const_name, const_bits, const_value, adr_names, adrlist_names, libs_name, libs_alias, libs, objects);
                 }
                 continue;
             }
@@ -2432,6 +2831,28 @@ int main(int argc, char* argv[])
             }
             else
             {
+                if (tokens.size() == 2 && tokens.back() == ";")
+                {
+                    string subf_name = tokens[0];
+
+                    int subf_index = -1;
+
+                    for (size_t i = 0; i < subfunctions.size(); ++i)
+                    {
+                        if (subfunctions[i].name == subf_name)
+                        {
+                            subf_index = (int)i;
+                            break;
+                        }
+                    }
+
+                    if (subf_index != -1)
+                    {
+                        generated_code << "    call subf_" << subf_name << "\n";
+                        continue;
+                    }
+                }
+
                 vector<string> original_tokens = tokens;
                 string op = tokens[0];
                 vector<string> args(tokens.begin() + 1, tokens.end());
@@ -2490,8 +2911,8 @@ int main(int argc, char* argv[])
                     if (destination) list_writebacks.push_back({list_name, index + "|" + temp});
                 }
                 compile_instruction(generated_code, tokens, var_name, var_bits,
-                    const_name, const_bits, const_value,
-                    libs_name, libs_alias, libs, objects);
+                    const_name, const_bits, const_value, adr_names, adrlist_names,
+                    libs_name, libs_alias, libs, objects, &lists);
                 for (const auto& wb : list_writebacks)
                 {
                     size_t split_at = wb.second.find('|');
@@ -2507,10 +2928,79 @@ int main(int argc, char* argv[])
 
         if (!construction_stack.empty())
             throw runtime_error("P021: Missing 'end;' for construction");
+        ostringstream subfunction_code;
 
+        for (const HydSubfunction& subf : subfunctions)
+        {
+            subfunction_code << "subf_" << subf.name << " PROC\n";
+
+            for (const string& instruction : subf.code)
+            {
+                vector<string> tokens = split(instruction);
+
+                if (tokens.empty())
+                    continue;
+
+                for (string& token : tokens)
+                token = resolve_clone_token(token, clones);
+
+                string first = tokens[0];
+
+                // Обработка вызова другой подфункции.
+                if (tokens.size() == 2 && tokens.back() == ";")
+                {
+                    bool found = false;
+
+                    for (const HydSubfunction& target : subfunctions)
+                    {
+                        if (target.name == first)
+                        {
+                            subfunction_code
+                                << "    call subf_" << first << "\n";
+
+                            found = true;
+                            break;
+                        }
+                    }
+
+                    if (found)
+                        continue;
+                }
+
+                // Обработка имён полей объектов.
+                for (string& token : tokens)
+                {
+                    size_t pos = token.find('>');
+
+                    if (pos != string::npos && pos > 0 && pos + 1 < token.size())
+                    {
+                        string object_name = token.substr(0, pos);
+                        string field_name = token.substr(pos + 1);
+
+                        if (find_symbol(var_name, object_name + "_" + field_name) != -1)
+                            token = object_name + "_" + field_name;
+                    }
+                }
+
+                compile_instruction(subfunction_code, tokens,
+                    var_name, var_bits,
+                    const_name, const_bits, const_value,
+                    adr_names, adrlist_names,
+                    libs_name, libs_alias, libs, objects, &lists);
+            }
+
+            subfunction_code << "    ret\n";
+            subfunction_code << "subf_" << subf.name << " ENDP\n\n";
+        }
         asmp << "\n.data\n";
         for (size_t i = 0; i < var_name.size(); i++)
             asmp << "    " << var_name[i] << " " << storage_type(var_bits[i]) << " 0\n";
+        for (const string& name : adrlist_names)
+        {
+            asmp << "    " << name << "__address DWORD 0\n";
+            asmp << "    " << name << "__length DWORD 0\n";
+            asmp << "    " << name << "__bits BYTE 0\n";
+        }
         for (const HlibLibrary& library : libs)
             for (const string& data_line : library.data_code)
                 asmp << data_line << "\n";
@@ -2518,12 +3008,18 @@ int main(int argc, char* argv[])
         asmp << "\n.code\nmain PROC\n";
         asmp << generated_code.str();
         asmp << "    invoke ExitProcess, 0\n";
-        asmp << "main ENDP\n\ndivision_error:\n    invoke ExitProcess, 1\nlist_index_error:\n    invoke ExitProcess, 2\nEND main\n";
+        asmp << "main ENDP\n\n";
+        asmp <<  subfunction_code.str() << "\n";
+        asmp << "division_error:\n    invoke ExitProcess, 1\nlist_index_error:\n    invoke ExitProcess, 2\nadrlist_error:\n    invoke ExitProcess, 3\nEND main\n";
         cout << "Hydronic: generated program.asm\n";
     }
     catch (const exception& e)
     {
-        cerr << "Hydronic compile error: " << e.what() << '\n';
+        cerr << "Hydronic compile error";
+        if (error_line > 0)
+            cerr << " (" << error_line << ')';
+        cerr << ": " << e.what();
+        
         return 1;
     }
     return 0;

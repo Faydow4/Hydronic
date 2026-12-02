@@ -1,12 +1,11 @@
 /lib
     lib console csl;
 /data
-    list word 8 12;
+    clist message "Hello World!";
 /code
     \main
         <csl> sep 0;
-        str_set word "Hello World!";
-        for j 0 11 0:
-            <csl> output word:j c;
+        for i 0 11 0:
+            <csl> output message:i c;
         end;
 /end
